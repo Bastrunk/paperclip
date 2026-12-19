@@ -32777,11 +32777,35 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
     }));
   });
 
-  it("updates reusable lease runnerTaskIdentity when controlPlaneRegistration attaches a warm follow-up turn", async () => {
+  it.each([
+    { label: "fast-path hit", toolRefreshOnResume: false, rejectLeaseWrite: false },
+    { label: "fast-path miss", toolRefreshOnResume: true, rejectLeaseWrite: false },
+    { label: "lease-write rejection cleanup", toolRefreshOnResume: false, rejectLeaseWrite: true },
+  ])("syncs reusable lease runnerTaskIdentity on warm follow-up attach ($label)", async ({ toolRefreshOnResume, rejectLeaseWrite }) => {
     const tempDir = await mkdtemp(join(tmpdir(), "native-warm-lease-sync-"));
     const checkpointReg = vi.spyOn(runnerCheckpoint, "nativeRunnerCheckpointRegistration").mockReturnValue(async () => undefined);
     const environmentId = `warm-sync-env-${randomUUID()}`;
+    const releaseSpies: Array<ReturnType<typeof vi.fn>> = [];
+    const ownerSpy = rejectLeaseWrite
+      ? (() => {
+          const orig = pluginTaskRuntime.createPluginRunnerTaskOwner;
+          return vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockImplementation((...args) => {
+            const owner = orig(...args);
+            const origReg = owner.driver.controlPlaneRegistration;
+            if (origReg) {
+              owner.driver.controlPlaneRegistration = async (...regArgs) => {
+                const reg = await origReg(...regArgs);
+                const spy = vi.spyOn(reg, "release");
+                releaseSpies.push(spy as unknown as ReturnType<typeof vi.fn>);
+                return reg;
+              };
+            }
+            return owner;
+          });
+        })()
+      : null;
     onTestFinished(async () => {
+      ownerSpy?.mockRestore();
       checkpointReg.mockRestore();
       vi.unstubAllEnvs();
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" });
@@ -32971,6 +32995,13 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
         };
       })
       .mockImplementationOnce(async () => {
+        if (toolRefreshOnResume) {
+          state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        }
+        const turn2TransportOptions = state.createTransport.mock.calls.at(-1)![0] as typeof transportOptions;
+        if (toolRefreshOnResume) {
+          expect(turn2TransportOptions).not.toBe(transportOptions);
+        }
         controller2 = new DurablePrpControlPlane({
           stateDirectory: join(transportOptions.stateDirectory!, "control-plane-second"),
           identity: transportOptions.prpIdentity! as ConstructorParameters<typeof DurablePrpControlPlane>[0]["identity"],
@@ -32984,7 +33015,7 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
           turnId: "turn-warm-2",
           itemId: "item-warm-2",
         };
-        registration2 = await transportOptions.controlPlaneRegistration(controller2, attachedIdentity);
+        registration2 = await turn2TransportOptions.controlPlaneRegistration(controller2, attachedIdentity);
         return {
           result: { summary: "turn 2 done" },
           terminal: { runTerminalState: "succeeded" },
@@ -33014,6 +33045,23 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
 
     const updates2: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const db2 = leaseDb(second, {}, {}, updates2);
+    if (rejectLeaseWrite) {
+      const origUpdate = db2.update.bind(db2);
+      db2.update = ((table: unknown) => {
+        if (table === environmentLeases) {
+          return {
+            set: () => ({
+              where: () => ({
+                returning: async () => {
+                  throw new Error("lease_write_failed");
+                },
+              }),
+            }),
+          };
+        }
+        return origUpdate(table as never);
+      }) as Db["update"];
+    }
     (db2 as unknown as Record<string, unknown>).transaction = async (fn: (tx: Db) => Promise<unknown>) => fn(db2);
     (db2 as unknown as Record<string, unknown>).execute = async () => [];
     const select2 = db2.select.bind(db2);
@@ -33049,11 +33097,12 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
       },
     })) as unknown as Db["select"];
 
-    await executePaperclipNativeSession({
+    const turn2Promise = executePaperclipNativeSession({
       db: db2,
       execution: second,
       runnerInstanceId: "warm-attach-runner",
       useRunnerd: true,
+      toolRefreshOnResume,
       runnerRemoteBinaryPath: controllerArtifact,
       runnerRemoteCodexPath: controllerArtifact,
       runnerIngressAuthorized: true,
@@ -33062,6 +33111,14 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
       managedAiCredentialHome: credDir,
       runnerExecutionTarget: makeTarget("lease-second", "resumed") as never,
     });
+
+    if (rejectLeaseWrite) {
+      await expect(turn2Promise).rejects.toThrow("lease_write_failed");
+      expect(releaseSpies.at(-1)).toHaveBeenCalledOnce();
+      return;
+    }
+
+    await turn2Promise;
 
     const dialect = new PgDialect();
     const leaseUpdates = updates2.filter(entry => entry.table === environmentLeases);

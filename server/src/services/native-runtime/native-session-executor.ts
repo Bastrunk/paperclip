@@ -85,7 +85,13 @@ import {
   WORKSPACE_PROVIDER_FAILED_CODE,
   type WorkspaceStorageRetryCode,
 } from "../workspace-provider-failure.js";
-import { assertAttachedPortableTask, readyPortableTaskSource, unlaunchedPortableTaskLease } from "../plugin-task-ownership.js";
+import {
+  assertAttachedPortableTask,
+  formatRunnerTaskIdentityMetadata,
+  readyPortableTaskSource,
+  syncAttachedPluginTaskLeaseIdentity,
+  unlaunchedPortableTaskLease,
+} from "../plugin-task-ownership.js";
 import { environmentTaskOperationSchema, environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
 import {
@@ -12915,8 +12921,7 @@ export function supportsWarmSandboxExecutionContext(provider: NativeExecutionInp
     || (provider.kind === "acpx" && (provider.agent === "claude" || provider.agent === "antigravity"));
 }
 
-function preExecutionTerminalFailureCode(error: unknown): string | null {
-  const message = error instanceof Error ? error.message : String(error);
+function preExecutionTerminalFailureCodeForMessage(message: string): string | null {
   if (message === "native_portable_task_ownership_unverified") {
     return "native_portable_task_ownership_unverified";
   }
@@ -12930,6 +12935,17 @@ function preExecutionTerminalFailureCode(error: unknown): string | null {
   return null;
 }
 
+function preExecutionTerminalFailureCode(error: unknown): string | null {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current !== undefined && current !== null; depth += 1) {
+    const message = current instanceof Error ? current.message : String(current);
+    const matched = preExecutionTerminalFailureCodeForMessage(message);
+    if (matched) return matched;
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return null;
+}
+
 async function settlePreExecutionTerminalFailure(
   db: Db,
   execution: NativeExecutionInput,
@@ -12939,7 +12955,7 @@ async function settlePreExecutionTerminalFailure(
   const failureCode = preExecutionTerminalFailureCode(error);
   if (!failureCode || typeof db?.update !== "function") return;
   try {
-    await db
+    const query = db
       .update(nativeRunFinalizations)
       .set({
         phase: "terminal_failure",
@@ -12959,6 +12975,17 @@ async function settlePreExecutionTerminalFailure(
           leaseOwner ? eq(nativeRunFinalizations.leaseOwner, leaseOwner) : isNull(nativeRunFinalizations.leaseOwner),
         ),
       );
+    const updated = typeof (query as { returning?: unknown }).returning === "function"
+      ? await (query as unknown as {
+          returning: (fields: Record<string, unknown>) => Promise<Array<{ runId: string }>>;
+        }).returning({ runId: nativeRunFinalizations.runId })
+      : await query;
+    if (Array.isArray(updated) && updated.length === 0) {
+      logger.warn(
+        { runId: execution.binding.runId, failureCode },
+        "pre-execution native terminal failure settlement matched no finalization rows",
+      );
+    }
   } catch (settlementError) {
     logger.warn(
       { err: settlementError, runId: execution.binding.runId, failureCode },
@@ -15217,14 +15244,7 @@ async function executePaperclipNativeSessionAttempt(
               const saved = await tx.update(environmentLeases).set({
                 metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
                   runnerTaskSessionRetained: true,
-                  runnerTaskIdentity: {
-                    runnerId: state.runnerInstanceId,
-                    leaseId: state.environmentLeaseId,
-                    runId: state.runId,
-                    sessionId: state.normalizedSessionId,
-                    turnId: state.turnId,
-                    itemId: state.itemId,
-                  },
+                  runnerTaskIdentity: formatRunnerTaskIdentityMetadata(state),
                 })}::jsonb`,
               })
                 .where(and(
@@ -15240,16 +15260,6 @@ async function executePaperclipNativeSessionAttempt(
           onDispatched: input.onTaskDispatched,
           mapReattachmentError: error => withRemoteRunnerTurnProof(error, root),
         });
-        if (remoteTarget.leaseId) {
-          warmState.setAttachedPluginTaskLease?.({
-            db: input.db,
-            companyId: input.execution.binding.companyId,
-            leaseId: remoteTarget.leaseId,
-            runId: input.execution.binding.runId,
-            taskId: description.taskId,
-            syncOnControlPlaneAttach: true,
-          });
-        }
       }
       const connectorAssignments = input.execution.provider.kind !== "muse"
         ? connectorToolDefinitionsForSkills(pinnedSkills)
@@ -15594,6 +15604,23 @@ async function executePaperclipNativeSessionAttempt(
           const stateLossCheckpoint = priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
+          const target = input.runnerExecutionTarget;
+          if (existingWarmSession && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && target.leaseId) {
+            // Apply to the selected backend's attach state so both fast-path hits and
+            // newly-built non-fast-path backends sync the reusable lease on attach.
+            const attachState = runnerdBackend?.warmAttachState ?? matchedWarmEntry?.warmAttachState;
+            const taskId = target.sandboxLeaseAcquisition?.providerLeaseId ?? attachState?.pluginTaskId;
+            if (taskId) {
+              attachState?.setAttachedPluginTaskLease?.({
+                db: input.db,
+                companyId: input.execution.binding.companyId,
+                leaseId: target.leaseId,
+                runId: input.execution.binding.runId,
+                taskId,
+                syncOnControlPlaneAttach: true,
+              });
+            }
+          }
           return executeNativeSession({
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
@@ -15702,24 +15729,7 @@ async function executePaperclipNativeSessionAttempt(
                 completionContract: input.execution.completionContract.contract,
               });
             },
-            existingSession: (() => {
-              const target = input.runnerExecutionTarget;
-              if (existingWarmSession && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && target.leaseId) {
-                const warmEntry = warmSessionId ? warmNativeSessions.get(warmSessionId) : undefined;
-                const taskId = target.sandboxLeaseAcquisition?.providerLeaseId ?? warmEntry?.warmAttachState?.pluginTaskId;
-                if (taskId) {
-                  warmEntry?.warmAttachState?.setAttachedPluginTaskLease?.({
-                    db: input.db,
-                    companyId: input.execution.binding.companyId,
-                    leaseId: target.leaseId,
-                    runId: input.execution.binding.runId,
-                    taskId,
-                    syncOnControlPlaneAttach: true,
-                  });
-                }
-              }
-              return existingWarmSession;
-            })(),
+            existingSession: existingWarmSession,
             persistedSession: persistedWarmSession,
             replaceAfterConfirmedProviderStateLoss: stateLossCheckpoint
               ? providerSessionReplaceableAfterStateLoss(stateLossCheckpoint, input.execution) : false,
@@ -20854,10 +20864,7 @@ async function createRunnerdBackendWithinSessionClaim(
       onSessionRetained: async state => {
         await input.db.transaction(async tx => {
           const saved = await tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
-            runnerTaskSessionRetained: true, runnerTaskIdentity: {
-              runnerId: state.runnerInstanceId, leaseId: state.environmentLeaseId,
-              runId: state.runId, sessionId: state.normalizedSessionId, turnId: state.turnId, itemId: state.itemId,
-            },
+            runnerTaskSessionRetained: true, runnerTaskIdentity: formatRunnerTaskIdentityMetadata(state),
           })}::jsonb` })
             .where(and(eq(environmentLeases.id, remoteTarget.leaseId!), eq(environmentLeases.companyId, input.execution.binding.companyId),
               eq(environmentLeases.providerLeaseId, description.taskId))).returning({ id: environmentLeases.id });
@@ -20966,42 +20973,15 @@ async function createRunnerdBackendWithinSessionClaim(
           syncOnControlPlaneAttach: Boolean(input.remoteWarmRecovery),
         }
       : null;
-    const syncAttachedPluginTaskLeaseIdentity = async (
+    const syncAttachedLeaseIdentity = async (
       identity: Record<string, unknown> | undefined,
     ) => {
-      if (!attachedPluginTaskLease?.syncOnControlPlaneAttach || !identity || identity.runId !== attachedPluginTaskLease.runId) {
-        return;
-      }
-      await attachedPluginTaskLease.db
-        .update(environmentLeases)
-        .set({
-          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
-            runnerTaskDispatched: true,
-            runnerTaskExecutionStopped: false,
-            runnerTaskSessionRetained: false,
-            runnerTaskIdentity: {
-              runnerId: identity.runnerInstanceId,
-              leaseId: identity.environmentLeaseId,
-              runId: identity.runId,
-              sessionId: identity.normalizedSessionId,
-              turnId: identity.turnId,
-              itemId: identity.itemId,
-            },
-          })}::jsonb`,
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(environmentLeases.id, attachedPluginTaskLease.leaseId),
-            eq(environmentLeases.companyId, attachedPluginTaskLease.companyId),
-            eq(environmentLeases.providerLeaseId, attachedPluginTaskLease.taskId),
-            eq(environmentLeases.heartbeatRunId, attachedPluginTaskLease.runId),
-            eq(environmentLeases.status, "active"),
-            isNull(environmentLeases.releasedAt),
-            sql`${environmentLeases.metadata}->>'driver' = 'plugin' and ${environmentLeases.metadata}->>'runnerTaskLease' = 'true' and coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') <> 'true'`,
-          ),
-        )
-        .returning({ id: environmentLeases.id });
+      if (!attachedPluginTaskLease?.syncOnControlPlaneAttach || !identity) return;
+      await syncAttachedPluginTaskLeaseIdentity(
+        attachedPluginTaskLease.db,
+        attachedPluginTaskLease,
+        identity,
+      );
     };
     const buildBackend = () => createNativeSessionBackend(input.execution, {
       retainedSystemInstructions,
@@ -21035,7 +21015,16 @@ async function createRunnerdBackendWithinSessionClaim(
             })(authority, identity);
           }
           const registration = await owner.driver.controlPlaneRegistration!(authority, identity, signal);
-          await syncAttachedPluginTaskLeaseIdentity(identity as Record<string, unknown> | undefined);
+          try {
+            await syncAttachedLeaseIdentity(identity as Record<string, unknown> | undefined);
+          } catch (error) {
+            try {
+              await (registration as { release?: () => Promise<void> | void } | undefined)?.release?.();
+            } catch {
+              // Preserve the lease-sync error so the caller sees the ownership failure.
+            }
+            throw error;
+          }
           return registration;
         } : owner.driver.controlPlaneRegistration,
         recoverSemanticToolInput: input.controllerPersistence
