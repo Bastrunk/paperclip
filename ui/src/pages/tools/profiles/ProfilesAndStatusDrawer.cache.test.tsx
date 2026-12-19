@@ -5,7 +5,10 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
+import { applyLiveEventFreeQueryDefaults } from "@/lib/live-reconcile";
+import { LiveUpdatesProvider } from "@/context/LiveUpdatesProvider";
 import { useProfileIndexData, useProfilesData } from "./useProfilesData";
+import { ArchivedStatusCardRow } from "@/pages/StatusCards/ArchivedStatusCardRow";
 import { StatusCardDetailDrawer } from "@/pages/StatusCards/StatusCardDetailDrawer";
 import type { StatusCardView } from "@/pages/StatusCards/types";
 
@@ -33,10 +36,33 @@ vi.mock("@/api/agents", () => ({ agentsApi: mockAgentsApi }));
 vi.mock("@/api/projects", () => ({ projectsApi: mockProjectsApi }));
 vi.mock("@/api/routines", () => ({ routinesApi: mockRoutinesApi }));
 vi.mock("@/api/statusCards", () => ({ statusCardsApi: mockStatusCardsApi }));
+vi.mock("@/api/auth", () => ({
+  authApi: { getSession: vi.fn().mockResolvedValue({ user: { id: "viewer" }, session: { id: "s1", userId: "viewer" } }) },
+}));
+vi.mock("@/api/health", () => ({
+  healthApi: { get: vi.fn().mockResolvedValue({ deploymentMode: "authenticated" }) },
+}));
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({ selectedCompanyId: "company-1", selectedCompany: { id: "company-1" } }),
+}));
+vi.mock("@/context/ToastContext", () => ({ useToastActions: () => ({ pushToast: vi.fn() }) }));
+vi.mock("@/lib/router", () => ({ useLocation: () => ({ pathname: "/tools/profiles", search: "" }) }));
 vi.mock("@/components/useSummaryDraftStream", () => ({ useSummaryDraftStream: () => ({ draft: null }) }));
 vi.mock("@/pages/StatusCards/SummarizerAgentSelect", () => ({ SummarizerAgentSelect: () => null }));
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+class MockSocket {
+  static instances: MockSocket[] = [];
+  readyState = 1;
+  onopen: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  onmessage: ((message: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor() { MockSocket.instances.push(this); }
+  send() {}
+  close() { this.readyState = 3; }
+}
 
 async function flushReact(ticks = 6) {
   for (let i = 0; i < ticks; i += 1) {
@@ -61,6 +87,14 @@ function ProfilesHarness({ companyId }: { companyId: string }) {
 function ProfileIndexHarness({ companyId }: { companyId: string }) {
   useProfileIndexData(companyId);
   return null;
+}
+
+function createProductionQueryClient() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 30_000, refetchOnWindowFocus: true } },
+  });
+  applyLiveEventFreeQueryDefaults(client);
+  return client;
 }
 
 function makeCard(): StatusCardView {
@@ -88,10 +122,12 @@ function makeCard(): StatusCardView {
 
 describe("useProfilesData and StatusCardDetailDrawer cache reuse", () => {
   const roots: Array<{ unmount: () => void }> = [];
+  const originalWebSocket = globalThis.WebSocket;
 
   afterEach(() => {
     while (roots.length > 0) act(() => roots.pop()!.unmount());
     document.body.innerHTML = "";
+    globalThis.WebSocket = originalWebSocket;
     vi.restoreAllMocks();
     vi.clearAllMocks();
   });
@@ -108,7 +144,7 @@ describe("useProfilesData and StatusCardDetailDrawer cache reuse", () => {
     mockProjectsApi.list.mockResolvedValue([{ id: "proj-1", name: "Core", archivedAt: null }]);
     mockRoutinesApi.list.mockResolvedValue([{ id: "routine-1", title: "Nightly" }]);
 
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const queryClient = createProductionQueryClient();
     const root = createRoot(document.createElement("div"));
     roots.push(root);
 
@@ -178,7 +214,7 @@ describe("useProfilesData and StatusCardDetailDrawer cache reuse", () => {
     mockStatusCardsApi.refresh.mockResolvedValue({ ok: true });
 
     const card = makeCard();
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const queryClient = createProductionQueryClient();
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -226,5 +262,124 @@ describe("useProfilesData and StatusCardDetailDrawer cache reuse", () => {
     expect(mockStatusCardsApi.updates).toHaveBeenCalledTimes(3);
     expect(mockStatusCardsApi.summaryRevisions).toHaveBeenCalledTimes(3);
     expect(mockStatusCardsApi.dryRun).toHaveBeenCalledTimes(3);
+  });
+
+  it("suppresses event-free refetches on <30s hidden-to-visible return under LiveUpdatesProvider and refreshes stale status card drawer", async () => {
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    MockSocket.instances = [];
+    vi.stubGlobal("WebSocket", MockSocket);
+    let visibility: DocumentVisibilityState = "visible";
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+
+    mockToolsApi.listProfiles.mockResolvedValue({ profiles: [] });
+    mockToolsApi.listProfileSummaries.mockResolvedValue({ profiles: [] });
+    mockToolsApi.listApplications.mockResolvedValue({ applications: [] });
+    mockToolsApi.listConnections.mockResolvedValue({ connections: [{ id: "conn-1", name: "GitHub" }] });
+    mockToolsApi.listCatalog.mockResolvedValue({ catalog: [] });
+    mockAgentsApi.list.mockResolvedValue([{ id: "agent-1", name: "Builder" }]);
+    mockProjectsApi.list.mockResolvedValue([{ id: "proj-1", name: "Core", archivedAt: null }]);
+    mockRoutinesApi.list.mockResolvedValue([{ id: "routine-1", title: "Nightly" }]);
+    mockStatusCardsApi.updates.mockResolvedValue([]);
+    mockStatusCardsApi.summaryRevisions.mockResolvedValue([]);
+    mockStatusCardsApi.dryRun.mockResolvedValue({ queries: [], mentionedIssues: [] });
+
+    const card = makeCard();
+    const queryClient = createProductionQueryClient();
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "viewer" }, session: { id: "s1", userId: "viewer" } });
+    queryClient.setQueryData(queryKeys.health, { deploymentMode: "authenticated" });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <LiveUpdatesProvider>
+              <ProfilesHarness companyId="company-1" />
+              <ProfileIndexHarness companyId="company-1" />
+              <ArchivedStatusCardRow card={card} onView={() => {}} onRestore={() => {}} />
+              <StatusCardDetailDrawer card={card} companyId="company-1" open onOpenChange={() => {}} initialTab="watched" />
+            </LiveUpdatesProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    act(() => MockSocket.instances.at(-1)?.onopen?.());
+    await flushReact();
+
+    const before = {
+      profiles: mockToolsApi.listProfiles.mock.calls.length,
+      summaries: mockToolsApi.listProfileSummaries.mock.calls.length,
+      applications: mockToolsApi.listApplications.mock.calls.length,
+      connections: mockToolsApi.listConnections.mock.calls.length,
+      catalog: mockToolsApi.listCatalog.mock.calls.length,
+      agents: mockAgentsApi.list.mock.calls.length,
+      projects: mockProjectsApi.list.mock.calls.length,
+      routines: mockRoutinesApi.list.mock.calls.length,
+      updates: mockStatusCardsApi.updates.mock.calls.length,
+      revisions: mockStatusCardsApi.summaryRevisions.mock.calls.length,
+      dryRun: mockStatusCardsApi.dryRun.mock.calls.length,
+    };
+
+    expect(before.profiles).toBe(1);
+    expect(before.summaries).toBe(1);
+    expect(before.applications).toBe(1);
+    expect(before.connections).toBe(1);
+    expect(before.catalog).toBe(1);
+    expect(before.updates).toBe(1);
+    expect(before.revisions).toBe(1);
+    expect(before.dryRun).toBe(1);
+
+    act(() => {
+      visibility = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await flushReact();
+    act(() => {
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      focusManager.setFocused(true);
+    });
+    await flushReact();
+
+    expect(mockToolsApi.listProfiles).toHaveBeenCalledTimes(before.profiles);
+    expect(mockToolsApi.listProfileSummaries).toHaveBeenCalledTimes(before.summaries);
+    expect(mockToolsApi.listApplications).toHaveBeenCalledTimes(before.applications);
+    expect(mockToolsApi.listConnections).toHaveBeenCalledTimes(before.connections);
+    expect(mockToolsApi.listCatalog).toHaveBeenCalledTimes(before.catalog);
+    expect(mockStatusCardsApi.updates).toHaveBeenCalledTimes(before.updates);
+    expect(mockStatusCardsApi.summaryRevisions).toHaveBeenCalledTimes(before.revisions);
+    expect(mockStatusCardsApi.dryRun).toHaveBeenCalledTimes(before.dryRun);
+    expect(mockAgentsApi.list).toHaveBeenCalledTimes(before.agents + 1);
+    expect(mockProjectsApi.list).toHaveBeenCalledTimes(before.projects + 1);
+    expect(mockRoutinesApi.list).toHaveBeenCalledTimes(before.routines + 1);
+
+    now += 35_000;
+    act(() => {
+      visibility = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await flushReact();
+    act(() => {
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await flushReact();
+
+    expect(mockToolsApi.listProfiles).toHaveBeenCalledTimes(before.profiles);
+    expect(mockToolsApi.listProfileSummaries).toHaveBeenCalledTimes(before.summaries);
+    expect(mockToolsApi.listApplications).toHaveBeenCalledTimes(before.applications);
+    expect(mockToolsApi.listConnections).toHaveBeenCalledTimes(before.connections);
+    expect(mockToolsApi.listCatalog).toHaveBeenCalledTimes(before.catalog);
+    expect(mockStatusCardsApi.updates).toHaveBeenCalledTimes(before.updates + 1);
+    expect(mockStatusCardsApi.summaryRevisions).toHaveBeenCalledTimes(before.revisions + 1);
+    expect(mockStatusCardsApi.dryRun).toHaveBeenCalledTimes(before.dryRun + 1);
   });
 });

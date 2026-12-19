@@ -1,19 +1,19 @@
 import { useMemo } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
-import { routinesApi } from "@/api/routines";
-import { toolsApi } from "@/api/tools";
-import { queryKeys } from "@/lib/queryKeys";
 import { groupCatalogByApp } from "./profile-model";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import {
+  companyRoutinesQuery,
+  toolApplicationsQuery,
+  toolCatalogQuery,
+  toolConnectionsQuery,
+  toolProfileSummariesQuery,
+  toolProfilesQuery,
+} from "@/lib/tools-queries";
 
 export function useProfileIndexData(companyId: string) {
-  const profiles = useQuery({
-    queryKey: [...queryKeys.tools.profiles(companyId), "summary"],
-    queryFn: () => toolsApi.listProfileSummaries(companyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const profiles = useQuery(toolProfileSummariesQuery(companyId));
   const agents = useQuery(companyAgentsQuery(companyId));
   return { profiles, agents };
 }
@@ -24,41 +24,16 @@ export function useProfileIndexData(companyId: string) {
  * connection) and the lookup maps both surfaces need.
  */
 export function useProfilesData(companyId: string) {
-  const profiles = useQuery({
-    queryKey: queryKeys.tools.profiles(companyId),
-    queryFn: () => toolsApi.listProfiles(companyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
-  const applications = useQuery({
-    queryKey: queryKeys.tools.applications(companyId),
-    queryFn: () => toolsApi.listApplications(companyId),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
-  const connections = useQuery({
-    queryKey: queryKeys.tools.connections(companyId),
-    queryFn: () => toolsApi.listConnections(companyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const profiles = useQuery(toolProfilesQuery(companyId));
+  const applications = useQuery(toolApplicationsQuery(companyId));
+  const connections = useQuery(toolConnectionsQuery(companyId));
   const agents = useQuery(companyAgentsQuery(companyId));
   const projects = useQuery(companyProjectsQuery(companyId));
-  const routines = useQuery({
-    queryKey: queryKeys.routines.list(companyId),
-    queryFn: () => routinesApi.list(companyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const routines = useQuery(companyRoutinesQuery(companyId));
 
   const connectionList = connections.data?.connections ?? [];
   const catalogQueries = useQueries({
-    queries: connectionList.map((c) => ({
-      queryKey: queryKeys.tools.catalog(c.id),
-      queryFn: () => toolsApi.listCatalog(c.id),
-      staleTime: 60_000,
-      refetchOnWindowFocus: false,
-    })),
+    queries: connectionList.map((c) => toolCatalogQuery(c.id)),
   });
   const catalog = useMemo(
     () => catalogQueries.flatMap((q) => q.data?.catalog ?? []),

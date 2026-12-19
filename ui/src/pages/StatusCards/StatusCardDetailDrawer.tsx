@@ -23,6 +23,11 @@ import { InlineBanner } from "@/components/InlineBanner";
 import { cn, formatDateTime, relativeTime } from "@/lib/utils";
 import { queryKeys } from "@/lib/queryKeys";
 import {
+  statusCardDryRunQuery,
+  statusCardSummaryRevisionsQuery,
+  statusCardUpdatesQuery,
+} from "@/lib/status-cards-queries";
+import {
   deriveStatusCardLifecycle,
   describeRefreshPolicy,
   STATUS_CARD_LIFECYCLE_PRESENTATION,
@@ -91,23 +96,17 @@ export function StatusCardDetailDrawer({
   }, [open, initialTab]);
 
   const updatesQuery = useQuery({
-    queryKey: card ? queryKeys.statusCards.updates(card.id) : ["status-cards", "detail", "none", "updates"],
-    queryFn: () => statusCardsApi.updates(card!.id),
+    ...statusCardUpdatesQuery(card?.id ?? "none"),
     enabled: Boolean(card && open),
-    staleTime: 30_000,
   });
   const updatesView = useQueryView(updatesQuery);
   const summaryRevisionsQuery = useQuery({
-    queryKey: card ? queryKeys.statusCards.summaryRevisions(card.id) : ["status-cards", "detail", "none", "summary-revisions"],
-    queryFn: () => statusCardsApi.summaryRevisions(card!.id),
+    ...statusCardSummaryRevisionsQuery(card?.id ?? "none"),
     enabled: Boolean(card && open && card.documentId),
-    staleTime: 30_000,
   });
   const dryRunQuery = useQuery({
-    queryKey: card ? queryKeys.statusCards.dryRun(card.id) : ["status-cards", "detail", "none", "dry-run"],
-    queryFn: () => statusCardsApi.dryRun(card!.id),
+    ...statusCardDryRunQuery(card?.id ?? "none"),
     enabled: Boolean(card && open && tab === "watched" && (card.queries.length > 0 || (card.mentionedIssueIds?.length ?? 0) > 0)),
-    staleTime: 30_000,
   });
   const dryRunView = useQueryView(dryRunQuery);
   const lifecycle = card ? deriveStatusCardLifecycle(card) : "fresh";
