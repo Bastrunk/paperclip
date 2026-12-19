@@ -94,17 +94,20 @@ export function StatusCardDetailDrawer({
     queryKey: card ? queryKeys.statusCards.updates(card.id) : ["status-cards", "detail", "none", "updates"],
     queryFn: () => statusCardsApi.updates(card!.id),
     enabled: Boolean(card && open),
+    staleTime: 30_000,
   });
   const updatesView = useQueryView(updatesQuery);
   const summaryRevisionsQuery = useQuery({
     queryKey: card ? queryKeys.statusCards.summaryRevisions(card.id) : ["status-cards", "detail", "none", "summary-revisions"],
     queryFn: () => statusCardsApi.summaryRevisions(card!.id),
     enabled: Boolean(card && open && card.documentId),
+    staleTime: 30_000,
   });
   const dryRunQuery = useQuery({
     queryKey: card ? queryKeys.statusCards.dryRun(card.id) : ["status-cards", "detail", "none", "dry-run"],
     queryFn: () => statusCardsApi.dryRun(card!.id),
     enabled: Boolean(card && open && tab === "watched" && (card.queries.length > 0 || (card.mentionedIssueIds?.length ?? 0) > 0)),
+    staleTime: 30_000,
   });
   const dryRunView = useQueryView(dryRunQuery);
   const lifecycle = card ? deriveStatusCardLifecycle(card) : "fresh";

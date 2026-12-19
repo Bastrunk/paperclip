@@ -1,21 +1,20 @@
 import { useMemo } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
-import { agentsApi } from "@/api/agents";
 import { routinesApi } from "@/api/routines";
 import { toolsApi } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
 import { groupCatalogByApp } from "./profile-model";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 
 export function useProfileIndexData(companyId: string) {
   const profiles = useQuery({
     queryKey: [...queryKeys.tools.profiles(companyId), "summary"],
     queryFn: () => toolsApi.listProfileSummaries(companyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
-  const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
-  });
+  const agents = useQuery(companyAgentsQuery(companyId));
   return { profiles, agents };
 }
 
@@ -28,25 +27,28 @@ export function useProfilesData(companyId: string) {
   const profiles = useQuery({
     queryKey: queryKeys.tools.profiles(companyId),
     queryFn: () => toolsApi.listProfiles(companyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const applications = useQuery({
     queryKey: queryKeys.tools.applications(companyId),
     queryFn: () => toolsApi.listApplications(companyId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const connections = useQuery({
     queryKey: queryKeys.tools.connections(companyId),
     queryFn: () => toolsApi.listConnections(companyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
-  const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
-  });
-  const projects = useQuery({
-    ...companyProjectsQuery(companyId),
-  });
+  const agents = useQuery(companyAgentsQuery(companyId));
+  const projects = useQuery(companyProjectsQuery(companyId));
   const routines = useQuery({
     queryKey: queryKeys.routines.list(companyId),
     queryFn: () => routinesApi.list(companyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const connectionList = connections.data?.connections ?? [];
@@ -55,6 +57,7 @@ export function useProfilesData(companyId: string) {
       queryKey: queryKeys.tools.catalog(c.id),
       queryFn: () => toolsApi.listCatalog(c.id),
       staleTime: 60_000,
+      refetchOnWindowFocus: false,
     })),
   });
   const catalog = useMemo(

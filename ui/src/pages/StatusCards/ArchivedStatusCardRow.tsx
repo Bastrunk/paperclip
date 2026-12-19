@@ -28,6 +28,7 @@ export function ArchivedStatusCardRow({
   const updatesQuery = useQuery({
     queryKey: queryKeys.statusCards.updates(card.id),
     queryFn: () => statusCardsApi.updates(card.id),
+    staleTime: 30_000,
   });
   const rollup = updatesQuery.data ? rollupUpdates(updatesQuery.data) : null;
 
