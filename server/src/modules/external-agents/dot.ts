@@ -5,7 +5,7 @@ import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker } from "./native-broker.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
-import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled } from "../../services/external-bot-authority.js";
+import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, grokGrantAccessIsCurrent, requireGrokRefreshScope } from "../../services/external-bot-authority.js";
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -41,6 +41,7 @@ const dotActiveBindingStatement = preparedStatement((db) =>
       and ${mcpOauthGrants.purpose} = 'agent'
       and ${mcpOauthGrants.scopes} @> '["paperclip:agent"]'::jsonb
       and ${mcpOauthGrants.revokedAt} is null
+      and ${grokGrantAccessIsCurrent}
   ) else ${bindings.grantId} is not null end` }).from(bindings)
     .where(and(
       eq(bindings.companyId, sql.placeholder("companyId")),
@@ -89,6 +90,12 @@ const PAPERCLIP_ASSIGNMENT_INSTRUCTIONS =
   "Accepting an offer starts work on the current assignment and leaves its assignee unchanged. " +
   "An earlier request to create an unassigned task describes its initial state. Use this Paperclip request and its current task data for your work and answer. " +
   "A prior request about another task is separate. Honor explicit ongoing restrictions and approval gates.";
+
+const GROK_TASK_CREATION_INSTRUCTIONS =
+  "For an explicitly unassigned task, use create_coordinated_tasks when it is available in the assignment catalog. " +
+  'For one unassigned Todo, call paperclip_grok_tool with name create_coordinated_tasks and arguments {"tasks":[{"title":"Task title","status":"todo","assigneeAgentId":null}]}. ' +
+  "In create_task, an omitted or null assigneeActorId defaults to your agent unless assigneeUserId is set. " +
+  "To link to the created task, append the task identifier from its completed receipt to taskLinkBaseUrl from the assignment.";
 
 const DIRECT_CHAT_INSTRUCTIONS =
   "Paperclip verified that the person who paired this connection sent the current message directly in their chat with you. " +
@@ -248,6 +255,7 @@ function createBroker(db: Db) {
         const [agent] = await tx.select().from(agents).where(and(eq(agents.id, b.agentId), eq(agents.companyId, b.companyId))).for("update");
         const [grant] = await tx.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id, principal.grant.id), isNull(mcpOauthGrants.revokedAt))).for("update");
         if (!grant || grant.agentId || !agent || !canConfigureAgentConnection(agent)) throw fail("Pairing authority is unavailable.");
+        if (b.providerKind === "grok_bot") requireGrokRefreshScope(grant.scopes);
         await tx.update(bindings).set({ grantId: grant.id, status: "connected", pairingCodeHash: null, pairingExpiresAt: null, updatedAt: new Date() }).where(eq(bindings.id, b.id));
         await tx.update(mcpOauthGrants).set({ agentId: b.agentId }).where(eq(mcpOauthGrants.id, grant.id));
         await updateAgentConfigurationInTransaction(tx as unknown as Db, agent.id, { adapterConfig: { ...agent.adapterConfig, [b.providerKind === "grok_bot" ? "externalBindingId" : "dotBindingId"]: b.id } },
@@ -437,7 +445,10 @@ function createBroker(db: Db) {
         ...(directChatReply ? { directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" } } : {}),
         completionInstructions: completionInstructions(toolPrefix),
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,
-        ...(grok ? { toolUsageInstructions: GROK_BOT_AGENT_TOOL_GUIDANCE } : {}),
+        ...(grok ? {
+          toolUsageInstructions: `${GROK_BOT_AGENT_TOOL_GUIDANCE}\n\n${GROK_TASK_CREATION_INSTRUCTIONS}`,
+          taskLinkBaseUrl: new URL(`/${encodeURIComponent(principal.company.issuePrefix)}/issues/`, principal.grant.resource).href,
+        } : {}),
         accounting: { usage: null, cost: null } };
     },
     operation: nativeBroker.operation,
@@ -706,7 +717,9 @@ function createBroker(db: Db) {
       }));
       await Promise.all(active.map(async runId => {
         await nativeBroker.revokeRun(runId);
-        await (await admissionHeartbeat(db)).cancelRun(runId, "Paperclip work stopped; Grok execution unconfirmed");
+        await (await admissionHeartbeat(db)).cancelRun(runId, "Paperclip work stopped; Grok execution unconfirmed", {
+          resultJson: { cancelledByActorType: "user", cancelledByUserId: operatorId },
+        });
       }));
       return { stopped: true, remoteTerminationConfirmed: false };
     },
