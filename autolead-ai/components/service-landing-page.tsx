@@ -6,6 +6,7 @@ import { EstimateForm } from "@/components/estimate-form";
 import { PhoneLink, SmsLink } from "@/components/phone-link";
 import { getState } from "@/lib/store";
 import { getBusinessPhone } from "@/lib/phone";
+import { ThemeToggle } from "@/components/theme-provider";
 
 export interface ServiceOffer {
   slug: string;
@@ -47,7 +48,10 @@ export async function ServiceLandingPage({ offer }: { offer: ServiceOffer }) {
         <Link className={offer.slug === "garage-floor-coatings" ? "selected" : ""} href="/services/garage-floor-coatings">Residential</Link>
         <a href="#service-area">Service area</a>
       </nav>
-      {phone ? <div className="marketing-contact-actions"><PhoneLink className="marketing-phone" phone={phone} label="Call" placement="header" /><SmsLink className="marketing-sms" phone={phone} /></div> : <a className="marketing-header-cta" href="#estimate-form">Request an estimate <ArrowUpRight size={14} /></a>}
+      <div className="marketing-contact-actions">
+        {phone ? <><PhoneLink className="marketing-phone" phone={phone} label="Call" placement="header" /><SmsLink className="marketing-sms" phone={phone} /></> : <a className="marketing-header-cta" href="#estimate-form">Request an estimate <ArrowUpRight size={14} /></a>}
+        <ThemeToggle className="marketing-theme-toggle" />
+      </div>
     </header>
 
     <main>

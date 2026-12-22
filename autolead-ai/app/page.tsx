@@ -5,6 +5,7 @@ import { ArrowRight, ArrowUpRight, MapPin } from "lucide-react";
 import { PhoneLink, SmsLink } from "@/components/phone-link";
 import { getState } from "@/lib/store";
 import { getBusinessPhone } from "@/lib/phone";
+import { ThemeToggle } from "@/components/theme-provider";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = {
@@ -58,7 +59,10 @@ export default async function HomePage() {
         <Link href="/services/garage-floor-coatings">Residential</Link>
         <a href="#service-area">Service area</a>
       </nav>
-      {phone ? <div className="marketing-contact-actions"><PhoneLink className="marketing-phone" phone={phone} label="Call" placement="homepage-header" /><SmsLink className="marketing-sms" phone={phone} label="Text" /></div> : <a className="marketing-header-cta" href="#services">Explore services <ArrowUpRight size={14} /></a>}
+      <div className="marketing-contact-actions">
+        {phone ? <><PhoneLink className="marketing-phone" phone={phone} label="Call" placement="homepage-header" /><SmsLink className="marketing-sms" phone={phone} label="Text" /></> : <a className="marketing-header-cta" href="#services">Explore services <ArrowUpRight size={14} /></a>}
+        <ThemeToggle className="marketing-theme-toggle" />
+      </div>
     </header>
 
     <main>
